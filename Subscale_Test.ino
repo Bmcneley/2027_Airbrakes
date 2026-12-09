@@ -59,7 +59,7 @@ enum class FLIGHT_ENVELOPE : uint8_t {
   TAKEOFF = 1,
   BURNOUT = 2,
   DESCENT = 3,
-  DEPLOYMENT = 4
+  LANDED = 4
 };
 
 struct GeneralVector {
@@ -751,7 +751,7 @@ void loop() {
           velocity = {};
         }
 
-        if(ROCKET_STATE != FLIGHT_ENVELOPE::IDLE && ROCKET_STATE != FLIGHT_ENVELOPE::DEPLOYMENT){
+        if(ROCKET_STATE != FLIGHT_ENVELOPE::IDLE && ROCKET_STATE != FLIGHT_ENVELOPE::LANDED){
         const float current_rel_alt_m = ground_alt_set ? (bmp_proc.altitude_m - ground_altitude_m) : 0.0f;
         const float current_acc_norm_g = std::sqrt(
         bno_proc.ax_g * bno_proc.ax_g +
@@ -832,7 +832,8 @@ void loop() {
 
   const uint32_t now_ms = millis();
   const float runtime_sec = static_cast<float>(now_ms) / 1000.0f; // Tracking the duration of the flight envelope
-  
+  static float take_off_time = 0.0f;
+
   if ((now_ms - last_print_ms) >= PRINT_MS) {
 
     last_print_ms = now_ms;
@@ -855,20 +856,21 @@ void loop() {
       velocity = {};
     }
 
-    if (acc_norm_g >= 1.5f && runtime_sec >= 6.0f && ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) {
+    if (acc_norm_g >= 5.0f && runtime_sec >= 6.0f && ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) {
       ROCKET_STATE = FLIGHT_ENVELOPE::TAKEOFF;
       Serial.printf("| TAKEOFF DETECTED at %.3f s | STATE: %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
-    } else if(acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::TAKEOFF && runtime_sec >= 15.0f && rel_alt_m >= 1.0f && velocity.z >= 1.0f) {
+      static float take_off_time = millis() / 1000.0f;
+    } else if((acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::TAKEOFF && runtime_sec >= 2.0f && rel_alt_m >= 212.0f && velocity.z >= 13.7f) || take_off_time >= 1.8f) {
       Serial.printf("| BURNOUT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
       ROCKET_STATE = FLIGHT_ENVELOPE::BURNOUT;
       myServo.writeMicroseconds(2000);
-    } else if(acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT && runtime_sec >= 30.0f && rel_alt_m >= 1.0f && velocity.z <= -1.0f) {
+    } else if((acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT && runtime_sec >= 15.0f && rel_alt_m >= 545.0f && velocity.z <= 0.0f) || take_off_time >= 14.0f) {
       ROCKET_STATE = FLIGHT_ENVELOPE::DESCENT;
       Serial.printf("| DESCENT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
       myServo.writeMicroseconds(500);
-    } else if(acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::DESCENT && runtime_sec >= 45.0f && rel_alt_m <= 15.0f) {
+    } else if(acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::DESCENT && runtime_sec >= 80.0f && rel_alt_m <= 15.0f) {
       Serial.printf("| DEPLOYMENT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
-      ROCKET_STATE = FLIGHT_ENVELOPE::DEPLOYMENT;
+      ROCKET_STATE = FLIGHT_ENVELOPE::LANDED;
     }
     
   }
