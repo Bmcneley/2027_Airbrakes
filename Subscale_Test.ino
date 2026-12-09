@@ -36,6 +36,14 @@ constexpr size_t ALT_AVG_WINDOW = 8;  // BMP581 @ 50 Hz  -> ~0.07 s lag
 constexpr float ACC_LPF_ALPHA = 2.0f / (ACC_AVG_WINDOW + 1);
 constexpr float ALT_LPF_ALPHA = 2.0f / (ALT_AVG_WINDOW + 1);
 
+// --- Flight timing ---
+// Sensor checks drive the state machine. Each FAILSAFE forces its transition if the
+// sensors have not triggered it by that many seconds after takeoff detection.
+constexpr float ARM_LOCKOUT_S      = 6.0f;  // No TAKEOFF in the first 6 s after boot
+constexpr float BURNOUT_FAILSAFE_S = 2.3f;  // OpenRocket burnout: 2.158 s after ignition
+constexpr float DESCENT_FAILSAFE_S = 15.0f; // OpenRocket apogee: 13.6 s (retract after apogee)
+constexpr float LANDED_FAILSAFE_S  = 80.0f; // OpenRocket ground hit: 69.6 s
+
 // Unit conversions
 constexpr float GRAVITY_MPS2     = 9.80665f;
 constexpr float GYRO_TO_RADIANPS = 0.0174532925f;
@@ -938,7 +946,7 @@ void loop() {
 
   const uint32_t now_ms = millis();
   const float runtime_sec = static_cast<float>(now_ms) / 1000.0f; // Tracking the duration of the flight envelope
-  static float take_off_time = 0.0f;
+  static float take_off_time = 0.0f; // runtime_sec at TAKEOFF detection
 
   // State checks use filtered signals (see FILTER_MODE)
   const float check_acc_g = ACC_FILTER.norm();
@@ -974,21 +982,38 @@ void loop() {
   // State checks run on every new BNO sample (100 Hz), not at the 5 Hz print rate,
   // so a transition is acted on within ~10 ms of the filtered signal crossing a threshold.
   if (new_bno_sample) {
-    if (check_acc_g >= 5.0f && runtime_sec >= 6.0f && ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) {
-      ROCKET_STATE = FLIGHT_ENVELOPE::TAKEOFF;
-      Serial.printf("| TAKEOFF DETECTED at %.3f s | STATE: %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
-      static float take_off_time = millis() / 1000.0f;
-    } else if((check_acc_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::TAKEOFF && runtime_sec >= 2.0f && check_alt_m >= 212.0f && velocity.z >= 13.7f) || take_off_time >= 1.8f) {
-      Serial.printf("| BURNOUT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
-      ROCKET_STATE = FLIGHT_ENVELOPE::BURNOUT;
-      myServo.writeMicroseconds(2000);
-    } else if((check_acc_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT && runtime_sec >= 15.0f && check_alt_m >= 545.0f && velocity.z <= 0.0f) || take_off_time >= 14.0f) {
-      ROCKET_STATE = FLIGHT_ENVELOPE::DESCENT;
-      Serial.printf("| DESCENT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
-      myServo.writeMicroseconds(500);
-    } else if(check_acc_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::DESCENT && runtime_sec >= 80.0f && check_alt_m <= 15.0f) {
-      Serial.printf("| DEPLOYMENT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
-      ROCKET_STATE = FLIGHT_ENVELOPE::LANDED;
+    // Seconds since TAKEOFF was detected (take_off_time is set at that moment)
+    const float flight_sec = (ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) ? 0.0f : (runtime_sec - take_off_time);
+
+    if (ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) {
+      if (check_acc_g >= 5.0f && runtime_sec >= ARM_LOCKOUT_S) {
+        ROCKET_STATE = FLIGHT_ENVELOPE::TAKEOFF;
+        take_off_time = runtime_sec;
+        Serial.printf("| TAKEOFF DETECTED at %.3f s | STATE: %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
+      }
+    } else if (ROCKET_STATE == FLIGHT_ENVELOPE::TAKEOFF) {
+      const bool sensor_burnout = check_acc_g <= 2.0f && check_alt_m >= 212.0f && velocity.z >= 13.7f;
+      if (sensor_burnout || flight_sec >= BURNOUT_FAILSAFE_S) {
+        ROCKET_STATE = FLIGHT_ENVELOPE::BURNOUT;
+        Serial.printf("| BURNOUT DETECTED at %.3f s (flight %.3f s, %s) | STATE %d |\n", runtime_sec, flight_sec,
+                      sensor_burnout ? "sensors" : "FAILSAFE", static_cast<int>(ROCKET_STATE));
+        myServo.writeMicroseconds(2000);
+      }
+    } else if (ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT) {
+      const bool sensor_apogee = check_acc_g <= 2.0f && check_alt_m >= 545.0f && velocity.z <= 0.0f;
+      if (sensor_apogee || flight_sec >= DESCENT_FAILSAFE_S) {
+        ROCKET_STATE = FLIGHT_ENVELOPE::DESCENT;
+        Serial.printf("| DESCENT DETECTED at %.3f s (flight %.3f s, %s) | STATE %d |\n", runtime_sec, flight_sec,
+                      sensor_apogee ? "sensors" : "FAILSAFE", static_cast<int>(ROCKET_STATE));
+        myServo.writeMicroseconds(500);
+      }
+    } else if (ROCKET_STATE == FLIGHT_ENVELOPE::DESCENT) {
+      const bool sensor_landed = check_acc_g <= 2.0f && check_alt_m <= 15.0f;
+      if (sensor_landed || flight_sec >= LANDED_FAILSAFE_S) {
+        ROCKET_STATE = FLIGHT_ENVELOPE::LANDED;
+        Serial.printf("| LANDED DETECTED at %.3f s (flight %.3f s, %s) | STATE %d |\n", runtime_sec, flight_sec,
+                      sensor_landed ? "sensors" : "FAILSAFE", static_cast<int>(ROCKET_STATE));
+      }
     }
   }
   
