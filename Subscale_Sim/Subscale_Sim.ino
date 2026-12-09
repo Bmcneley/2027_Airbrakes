@@ -60,6 +60,11 @@ constexpr float BURNOUT_FAILSAFE_S = 2.3f;  // OpenRocket burnout: 2.158 s after
 constexpr float DESCENT_FAILSAFE_S = 15.0f; // OpenRocket apogee: 13.6 s (retract after apogee)
 constexpr float LANDED_FAILSAFE_S  = 80.0f; // OpenRocket ground hit: 69.6 s
 
+// Barometric vertical velocity: change in filtered altitude across the window.
+// Used for the landing check (integrated accel drifts too far over a full flight).
+constexpr size_t BARO_VEL_WINDOW      = 50;   // 1 s of BMP581 samples @ 50 Hz
+constexpr float  LANDED_MAX_SPEED_MPS = 1.0f; // |baro velocity| below this counts as landed (main: ~6.5 m/s)
+
 Servo myServo;
 const int servoPin = 5; // Any PWM-capable GPIO on ESP32-S3
 
@@ -233,6 +238,36 @@ struct AccelCheckFilter {
 static AccelCheckFilter ACC_FILTER{};
 static CheckFilter<ALT_AVG_WINDOW> REL_ALT_FILTER{ALT_LPF_ALPHA};
 
+// Vertical velocity from the change in altitude between the oldest and newest
+// samples of a sliding window (timestamps used, so uneven sample spacing is fine)
+template <size_t N>
+class BaroVelocity {
+  static_assert(N >= 2, "Window needs at least two samples");
+public:
+  void update(float alt_m, uint32_t time_us) {
+    alt_[idx_] = alt_m;
+    t_us_[idx_] = time_us;
+    idx_ = (idx_ + 1) % N;
+    if (count_ < N) ++count_;
+  }
+  float value() const {
+    if (count_ < 2) return 0.0f;
+    const size_t newest = (idx_ + N - 1) % N;
+    const size_t oldest = (count_ < N) ? 0 : idx_;
+    const float dt = static_cast<float>(t_us_[newest] - t_us_[oldest]) * 1e-6f;
+    return (dt > 0.0f) ? (alt_[newest] - alt_[oldest]) / dt : 0.0f;
+  }
+  bool valid() const { return count_ == N; } // Full window (fills on the pad)
+
+private:
+  std::array<float, N> alt_{};
+  std::array<uint32_t, N> t_us_{};
+  size_t idx_ = 0;
+  size_t count_ = 0;
+};
+
+static BaroVelocity<BARO_VEL_WINDOW> BARO_VEL{};
+
 struct LOG_RECORD {
   uint32_t time_us = 0;
   uint8_t  state = 0;
@@ -248,6 +283,7 @@ struct LOG_RECORD {
   uint16_t servo_us = 0;
   float    acc_norm_filt_g = 0.0f;
   float    rel_alt_filt_m = 0.0f;
+  float    baro_vz_mps = 0.0f;
 };
 
 template <typename T, size_t Capacity>
@@ -515,7 +551,7 @@ static void loggerTask(void* pvParameters) {
 
   logFile = LittleFS.open(path, FILE_WRITE);
   if (logFile) {
-    logFile.println("time_us,state,calib,qw,qx,qy,qz,ax_g,ay_g,az_g,acc_norm_g,gx_radps,gy_radps,gz_radps,pressure_Pa,temp_C,rel_alt_m,vx,vy,vz,servo_us,acc_norm_filt_g,rel_alt_filt_m");
+    logFile.println("time_us,state,calib,qw,qx,qy,qz,ax_g,ay_g,az_g,acc_norm_g,gx_radps,gy_radps,gz_radps,pressure_Pa,temp_C,rel_alt_m,vx,vy,vz,servo_us,acc_norm_filt_g,rel_alt_filt_m,baro_vz_mps");
     logFile.flush();
     header_written = true;
   }
@@ -529,7 +565,7 @@ static void loggerTask(void* pvParameters) {
       if (logFile && header_written && logging_active) {
         int len = snprintf(
             line, sizeof(line),
-            "%lu,%u,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%u,%.3f,%.2f\n",
+            "%lu,%u,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%u,%.3f,%.2f,%.3f\n",
             static_cast<unsigned long>(rec.time_us),
             static_cast<unsigned>(rec.state),
             static_cast<unsigned>(rec.calib),
@@ -539,7 +575,7 @@ static void loggerTask(void* pvParameters) {
             rec.pressure_Pa, rec.temp_C, rec.rel_alt_m,
             rec.vx, rec.vy, rec.vz,
             static_cast<unsigned>(rec.servo_us),
-            rec.acc_norm_filt_g, rec.rel_alt_filt_m);
+            rec.acc_norm_filt_g, rec.rel_alt_filt_m, rec.baro_vz_mps);
         if (len > 0) {
           logFile.write(reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(len));
           wrote_any = true;
@@ -793,6 +829,7 @@ void loop() {
         rec.servo_us    = current_servo_us;
         rec.acc_norm_filt_g = ACC_FILTER.norm();
         rec.rel_alt_filt_m  = REL_ALT_FILTER.value();
+        rec.baro_vz_mps     = BARO_VEL.value();
         LOG_Buffer.push(rec);
         }
       }
@@ -817,6 +854,7 @@ void loop() {
       ground_alt_set = true;
     }
     REL_ALT_FILTER.update(ground_alt_set ? (bmp_proc.altitude_m - ground_altitude_m) : 0.0f);
+    BARO_VEL.update(REL_ALT_FILTER.value(), popped_bmp.time_micros);
   }
 
   const float acc_norm_g = std::sqrt(
@@ -855,8 +893,8 @@ void loop() {
     bno_proc.gx_radps, bno_proc.gy_radps, bno_proc.gz_radps);
     Serial.printf("BMP581 P: %.2f Pa | T: %.2f C | RelAlt: %.2f m\n",
     bmp_proc.pressure_Pa, bmp_proc.temp_C, rel_alt_m);
-    Serial.printf("Filtered (%s) AccNorm: %.3f g | RelAlt: %.2f m\n",
-    FILTER_MODE == FilterMode::MOVING_AVERAGE ? "avg" : "lpf", check_acc_g, check_alt_m);
+    Serial.printf("Filtered (%s) AccNorm: %.3f g | RelAlt: %.2f m | BaroVz: %.2f m/s\n",
+    FILTER_MODE == FilterMode::MOVING_AVERAGE ? "avg" : "lpf", check_acc_g, check_alt_m, BARO_VEL.value());
     Serial.printf("Vel (m/s) X: %.3f Y: %.3f Z: %.3f\n", velocity.x, velocity.y, velocity.z);
     Serial.printf("Time Elapsed: %.3f | State: %d\n\n", now_ms/1000.0f, static_cast<int>(ROCKET_STATE));
 
@@ -897,7 +935,8 @@ void loop() {
         myServo.writeMicroseconds(500);
       }
     } else if (ROCKET_STATE == FLIGHT_ENVELOPE::DESCENT) {
-      const bool sensor_landed = check_acc_g <= 2.0f && check_alt_m <= 15.0f;
+      const bool sensor_landed = check_acc_g <= 2.0f && check_alt_m <= 15.0f &&
+                                 BARO_VEL.valid() && std::fabs(BARO_VEL.value()) < LANDED_MAX_SPEED_MPS;
       if (sensor_landed || flight_sec >= LANDED_FAILSAFE_S) {
         ROCKET_STATE = FLIGHT_ENVELOPE::LANDED;
         Serial.printf("| LANDED DETECTED at %.3f s (flight %.3f s, %s) | STATE %d |\n", runtime_sec, flight_sec,
