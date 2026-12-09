@@ -298,7 +298,26 @@ private:
   LowPass1D lpf_{};
 };
 
-static CheckFilter<ACC_AVG_WINDOW> ACC_NORM_FILTER{ACC_LPF_ALPHA};
+// Accel is filtered per body axis and the norm taken afterwards: noise on each
+// axis averages toward zero, whereas averaging an already-computed norm keeps
+// the noise as a positive bias (|noise| > 0).
+struct AccelCheckFilter {
+  CheckFilter<ACC_AVG_WINDOW> x{ACC_LPF_ALPHA};
+  CheckFilter<ACC_AVG_WINDOW> y{ACC_LPF_ALPHA};
+  CheckFilter<ACC_AVG_WINDOW> z{ACC_LPF_ALPHA};
+
+  void update(float ax, float ay, float az) {
+    x.update(ax);
+    y.update(ay);
+    z.update(az);
+  }
+  float norm() const {
+    const float fx = x.value(), fy = y.value(), fz = z.value();
+    return std::sqrt(fx * fx + fy * fy + fz * fz);
+  }
+};
+
+static AccelCheckFilter ACC_FILTER{};
 static CheckFilter<ALT_AVG_WINDOW> REL_ALT_FILTER{ALT_LPF_ALPHA};
 
 struct LOG_RECORD {
@@ -612,14 +631,14 @@ void loop() {
   }
   static uint32_t last_bno_sample_us = 0;
   RAW_BNO_DATA popped_bno{};
+  bool new_bno_sample = false;
 
   while (BNO_Buffer.pop(popped_bno)) {
     processBNO(popped_bno, bno_proc);
     ACC_LPF.update(bno_proc.ax_g, bno_proc.ay_g, bno_proc.az_g);
     GYRO_LPF.update(bno_proc.gx_radps, bno_proc.gy_radps, bno_proc.gz_radps);
-    ACC_NORM_FILTER.update(std::sqrt(bno_proc.ax_g * bno_proc.ax_g +
-                                     bno_proc.ay_g * bno_proc.ay_g +
-                                     bno_proc.az_g * bno_proc.az_g));
+    ACC_FILTER.update(bno_proc.ax_g, bno_proc.ay_g, bno_proc.az_g);
+    new_bno_sample = true;
 
     if (last_bno_sample_us != 0) {
       const float dt_sec = static_cast<float>(popped_bno.time_micros - last_bno_sample_us) * 1e-6f;
@@ -681,7 +700,7 @@ void loop() {
         rec.vy          = velocity.y;
         rec.vz          = velocity.z;
         rec.servo_us    = current_servo_us;
-        rec.acc_norm_filt_g = ACC_NORM_FILTER.value();
+        rec.acc_norm_filt_g = ACC_FILTER.norm();
         rec.rel_alt_filt_m  = REL_ALT_FILTER.value();
         LOG_Buffer.push(rec);
         }
@@ -724,13 +743,14 @@ void loop() {
   const float runtime_sec = static_cast<float>(now_ms) / 1000.0f; // Tracking the duration of the flight envelope
   static float take_off_time = 0.0f;
 
+  // State checks use filtered signals (see FILTER_MODE)
+  const float check_acc_g = ACC_FILTER.norm();
+  const float check_alt_m = REL_ALT_FILTER.value();
+
   if ((now_ms - last_print_ms) >= PRINT_MS) {
 
     last_print_ms = now_ms;
     const float rel_alt_m = ground_alt_set ? (bmp_proc.altitude_m - ground_altitude_m) : 0.0f;
-    // State checks use filtered signals (see FILTER_MODE)
-    const float check_acc_g = ACC_NORM_FILTER.value();
-    const float check_alt_m = REL_ALT_FILTER.value();
 
     if (CFG.verbose) {
       const float sim_t = simTimeSec(now_us);
@@ -751,6 +771,12 @@ void loop() {
       velocity = {};
     }
 
+
+  }
+
+  // State checks run on every new BNO sample (100 Hz), not at the 5 Hz print rate,
+  // so a transition is acted on within ~10 ms of the filtered signal crossing a threshold.
+  if (new_bno_sample) {
     if (check_acc_g >= 5.0f && runtime_sec >= 6.0f && ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) {
       ROCKET_STATE = FLIGHT_ENVELOPE::TAKEOFF;
       Serial.printf("| TAKEOFF DETECTED at %.3f s | STATE: %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
@@ -768,7 +794,6 @@ void loop() {
       Serial.printf("| DEPLOYMENT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
       ROCKET_STATE = FLIGHT_ENVELOPE::LANDED;
     }
-
   }
 
 }
