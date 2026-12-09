@@ -25,6 +25,11 @@ from rocketpy import Environment, Flight, Function, Rocket, SolidMotor
 # ----------------------------------------------------------------------------
 
 
+# SI -> imperial conversion factors (simulation runs in SI; outputs are imperial)
+M_TO_FT = 3.28084
+N_TO_LBF = 0.224809
+
+
 # Folders (relative to parameters.json) that hold drag_curve.csv / thrust_source.csv
 CSV_FOLDERS = ["airbrakes_csv", "subscale"]
 
@@ -78,8 +83,9 @@ def build_and_fly(params, base_dir):
     return env, rocket, motor, flight, thrust_raw, drag_raw, drag_clean
 
 
-def build_rocket(params, base_dir, verbose=True):
-    """Environment + motor + rocket from parameters.json (no flight yet)."""
+def build_rocket(params, base_dir, verbose=True, drag_scale=1.0):
+    """Environment + motor + rocket from parameters.json (no flight yet).
+    drag_scale multiplies the whole Cd(Mach) curve (for calibrating to a known apogee)."""
     env_p, rkt_p, mot_p = params["environment"], params["rocket"], params["motors"]
 
     # --- Environment: standard atmosphere + constant wind (OpenRocket default style)
@@ -117,6 +123,7 @@ def build_rocket(params, base_dir, verbose=True):
 
     # --- Drag: the OpenRocket export has duplicate Mach values -> clean it
     drag_raw, drag_clean = load_curve(find_file(rkt_p["drag_curve"], base_dir))
+    drag_clean[:, 1] *= drag_scale
 
     # --- Inertia: RocketPy wants (I11, I22, I33) with I33 about the long axis.
     # ork2json sometimes writes the large (pitch/yaw) value last -> fix it.
@@ -177,35 +184,46 @@ def build_rocket(params, base_dir, verbose=True):
 
 
 def make_figure(params, env, rocket, flight, thrust_raw, drag_raw, drag_clean, out_png):
-    orr = params.get("stored_results", {})
+    orr = dict(params.get("stored_results", {}))
     elev = env.elevation
 
+    # Everything below is plotted in imperial units (ft, ft/s, ft/s², lbf)
     t, z = fn_array(flight.z)
-    alt = z - elev
+    alt = (z - elev) * M_TO_FT
     tv, vz = fn_array(flight.vz)
+    vz = vz * M_TO_FT
     ts, speed = fn_array(flight.speed)
+    speed = speed * M_TO_FT
     ta, acc = fn_array(flight.acceleration)
-    t_apo, apo = flight.apogee_time, flight.apogee - elev
+    acc = acc * M_TO_FT
+    t_apo, apo = flight.apogee_time, (flight.apogee - elev) * M_TO_FT
+    thrust_t, thrust_lbf = thrust_raw[:, 0], thrust_raw[:, 1] * N_TO_LBF
+    # OpenRocket stored results are SI -> convert the ones we compare against
+    for k in ("max_altitude", "max_velocity", "max_acceleration",
+              "launch_rod_velocity", "ground_hit_velocity"):
+        if orr.get(k) is not None:
+            orr[k] *= M_TO_FT
 
     blue, orange, gray, green = "#2563eb", "#ea580c", "#6b7280", "#16a34a"
-    plt.rcParams.update({"font.size": 10, "axes.grid": True, "grid.alpha": 0.3,
+    plt.rcParams.update({"font.size": 22, "font.weight": "bold", "axes.labelweight": "bold", "axes.titleweight": "bold", "axes.titlesize": 26, "axes.labelsize": 24,
+                         "legend.fontsize": 20, "xtick.labelsize": 20, "ytick.labelsize": 20,
+                         "lines.linewidth": 3, "axes.grid": True, "grid.alpha": 0.3,
                          "axes.spines.top": False, "axes.spines.right": False})
 
-    fig = plt.figure(figsize=(16, 11), constrained_layout=True)
+    fig = plt.figure(figsize=(30, 21), constrained_layout=True)
     gs = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.55])
     name = params.get("id", {}).get("rocket_name", "Rocket")
-    fig.suptitle(f"{name} — RocketPy flight vs OpenRocket", fontsize=15, fontweight="bold")
+    fig.suptitle(f"{name} — RocketPy flight vs OpenRocket", fontsize=32, fontweight="bold")
 
     # 1. Altitude
     ax = fig.add_subplot(gs[0, 0])
     ax.plot(t, alt, color=blue, lw=2, label="RocketPy")
-    ax.plot(t_apo, apo, "o", color=blue)
-    ax.annotate(f"Apogee {apo:.0f} m\n@ {t_apo:.1f} s", (t_apo, apo),
-                textcoords="offset points", xytext=(10, -30), color=blue)
+    ax.plot(t_apo, apo, "o", color=blue, ms=8,
+            label=f"RocketPy apogee {apo:.0f} ft @ {t_apo:.1f} s")
     if "max_altitude" in orr:
         ax.axhline(orr["max_altitude"], color=orange, ls="--", lw=1.5,
-                   label=f"OpenRocket apogee {orr['max_altitude']:.0f} m")
-    ax.set(title="Altitude (AGL)", xlabel="Time (s)", ylabel="Altitude (m)", ylim=(0, None))
+                   label=f"OpenRocket apogee {orr['max_altitude']:.0f} ft")
+    ax.set(title="Altitude (AGL)", xlabel="Time (s)", ylabel="Altitude (ft)", ylim=(0, max(apo, orr.get("max_altitude") or 0) * 1.4))
     ax.legend(loc="upper right")
 
     # 2. Ascent zoom: altitude to apogee
@@ -218,7 +236,7 @@ def make_figure(params, env, rocket, flight, thrust_raw, drag_raw, drag_clean, o
     ax.plot(t_apo, apo, "o", color=blue, ms=8, label="RocketPy apogee")
     ax.axvline(flight.rocket.motor.burn_out_time, color=gray, ls=":", lw=1)
     ax.text(flight.rocket.motor.burn_out_time, 0.05 * apo, " burnout", color=gray)
-    ax.set(title="Ascent to apogee", xlabel="Time (s)", ylabel="Altitude (m)", ylim=(0, None))
+    ax.set(title="Ascent to apogee", xlabel="Time (s)", ylabel="Altitude (ft)", ylim=(0, None))
     ax.legend(loc="lower right")
 
     # 3. Velocity
@@ -227,9 +245,9 @@ def make_figure(params, env, rocket, flight, thrust_raw, drag_raw, drag_clean, o
     ax.plot(tv, vz, color=green, lw=1.5, alpha=0.8, label="Vertical velocity")
     if "max_velocity" in orr:
         ax.axhline(orr["max_velocity"], color=orange, ls="--", lw=1.5,
-                   label=f"OpenRocket max {orr['max_velocity']:.0f} m/s")
+                   label=f"OpenRocket max {orr['max_velocity']:.0f} ft/s")
     ax.axhline(0, color="k", lw=0.6)
-    ax.set(title="Velocity", xlabel="Time (s)", ylabel="m/s")
+    ax.set(title="Velocity", xlabel="Time (s)", ylabel="ft/s")
     ax.legend(loc="upper right")
 
     # 4. Acceleration (first ~ apogee time)
@@ -238,19 +256,19 @@ def make_figure(params, env, rocket, flight, thrust_raw, drag_raw, drag_clean, o
     ax.plot(ta[m], acc[m], color=blue, lw=2, label="RocketPy")
     if "max_acceleration" in orr:
         ax.axhline(orr["max_acceleration"], color=orange, ls="--", lw=1.5,
-                   label=f"OpenRocket max {orr['max_acceleration']:.0f} m/s²")
-    ax.set(title="Acceleration (to apogee)", xlabel="Time (s)", ylabel="m/s²")
+                   label=f"OpenRocket max {orr['max_acceleration']:.0f} ft/s²")
+    ax.set(title="Acceleration (to apogee)", xlabel="Time (s)", ylabel="ft/s²")
     ax.legend(loc="upper right")
 
     # 5. Thrust curve
     ax = fig.add_subplot(gs[1, 1])
-    ax.plot(thrust_raw[:, 0], thrust_raw[:, 1], color=orange, lw=2)
-    ax.fill_between(thrust_raw[:, 0], thrust_raw[:, 1], color=orange, alpha=0.15)
-    impulse = np.trapezoid(thrust_raw[:, 1], thrust_raw[:, 0]) if hasattr(np, "trapezoid") \
-        else np.trapz(thrust_raw[:, 1], thrust_raw[:, 0])
-    ax.text(0.97, 0.95, f"Total impulse {impulse:.0f} N·s\nPeak {thrust_raw[:, 1].max():.0f} N"
-            f"\nBurn {thrust_raw[-1, 0]:.2f} s", transform=ax.transAxes, ha="right", va="top")
-    ax.set(title="Motor thrust curve", xlabel="Time (s)", ylabel="Thrust (N)", ylim=(0, None))
+    ax.plot(thrust_t, thrust_lbf, color=orange, lw=2)
+    ax.fill_between(thrust_t, thrust_lbf, color=orange, alpha=0.15)
+    impulse = np.trapezoid(thrust_lbf, thrust_t) if hasattr(np, "trapezoid") \
+        else np.trapz(thrust_lbf, thrust_t)
+    ax.text(0.97, 0.95, f"Total impulse {impulse:.0f} lbf·s\nPeak {thrust_lbf.max():.0f} lbf"
+            f"\nBurn {thrust_t[-1]:.2f} s", transform=ax.transAxes, ha="right", va="top")
+    ax.set(title="Motor thrust curve", xlabel="Time (s)", ylabel="Thrust (lbf)", ylim=(0, None))
 
     # 6. Drag curve
     ax = fig.add_subplot(gs[1, 2])
@@ -263,14 +281,14 @@ def make_figure(params, env, rocket, flight, thrust_raw, drag_raw, drag_clean, o
     ax = fig.add_subplot(gs[2, :])
     ax.axis("off")
     rows = [
-        ("Apogee (m)", apo, orr.get("max_altitude")),
+        ("Apogee (ft)", apo, orr.get("max_altitude")),
         ("Time to apogee (s)", t_apo, orr.get("time_to_apogee")),
-        ("Max velocity (m/s)", flight.max_speed, orr.get("max_velocity")),
+        ("Max velocity (ft/s)", flight.max_speed * M_TO_FT, orr.get("max_velocity")),
         ("Max Mach", flight.max_mach_number, orr.get("max_mach")),
-        ("Max acceleration (m/s²)", flight.max_acceleration, orr.get("max_acceleration")),
-        ("Rail exit velocity (m/s)", flight.out_of_rail_velocity, orr.get("launch_rod_velocity")),
+        ("Max accel., ascent (ft/s²)", acc[ta <= t_apo].max(), orr.get("max_acceleration")),
+        ("Rail exit velocity (ft/s)", flight.out_of_rail_velocity * M_TO_FT, orr.get("launch_rod_velocity")),
         ("Flight time (s)", flight.t_final, orr.get("flight_time")),
-        ("Ground hit velocity (m/s)", abs(flight.impact_velocity), orr.get("ground_hit_velocity")),
+        ("Ground hit velocity (ft/s)", abs(flight.impact_velocity) * M_TO_FT, orr.get("ground_hit_velocity")),
     ]
     cell = []
     for label, rp, orv in rows:
@@ -279,16 +297,17 @@ def make_figure(params, env, rocket, flight, thrust_raw, drag_raw, drag_clean, o
     tbl = ax.table(cellText=cell, colLabels=["Metric", "RocketPy", "OpenRocket", "Difference"],
                    loc="center", cellLoc="center", colWidths=[0.28, 0.16, 0.16, 0.14])
     tbl.auto_set_font_size(False)
-    tbl.set_fontsize(10.5)
-    tbl.scale(1, 1.45)
+    tbl.set_fontsize(22)
+    tbl.scale(1, 2.6)
     for (r, c), cobj in tbl.get_celld().items():
         cobj.set_edgecolor("#d1d5db")
         if r == 0:
             cobj.set_facecolor("#1f2937")
             cobj.set_text_props(color="white", fontweight="bold")
-        elif r == 1:
-            cobj.set_facecolor("#eff6ff")
+        else:
             cobj.set_text_props(fontweight="bold")
+            if r == 1:
+                cobj.set_facecolor("#eff6ff")
 
     fig.savefig(out_png, dpi=150)
     print(f"Saved figure -> {out_png}")
@@ -298,13 +317,13 @@ def make_figure(params, env, rocket, flight, thrust_raw, drag_raw, drag_clean, o
 def save_csv(flight, env, out_csv):
     t, z = fn_array(flight.z)
     cols = {
-        "altitude_agl_m": z - env.elevation,
-        "vz_m_s": np.interp(t, *fn_array(flight.vz)),
-        "speed_m_s": np.interp(t, *fn_array(flight.speed)),
-        "acceleration_m_s2": np.interp(t, *fn_array(flight.acceleration)),
+        "altitude_agl_ft": (z - env.elevation) * M_TO_FT,
+        "vz_ft_s": np.interp(t, *fn_array(flight.vz)) * M_TO_FT,
+        "speed_ft_s": np.interp(t, *fn_array(flight.speed)) * M_TO_FT,
+        "acceleration_ft_s2": np.interp(t, *fn_array(flight.acceleration)) * M_TO_FT,
         "mach": np.interp(t, *fn_array(flight.mach_number)),
-        "x_m": np.interp(t, *fn_array(flight.x)),
-        "y_m": np.interp(t, *fn_array(flight.y)),
+        "x_ft": np.interp(t, *fn_array(flight.x)) * M_TO_FT,
+        "y_ft": np.interp(t, *fn_array(flight.y)) * M_TO_FT,
     }
     data = np.column_stack([t] + list(cols.values()))
     np.savetxt(out_csv, data, delimiter=",", header="time_s," + ",".join(cols), comments="",

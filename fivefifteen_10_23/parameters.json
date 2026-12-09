@@ -1,0 +1,122 @@
+{
+    "elliptical_fins": {},
+    "environment": {
+        "base_pressure": null,
+        "base_temperature": null,
+        "date": null,
+        "elevation": 0.0,
+        "geodetic_method": "spherical",
+        "latitude": 28.61,
+        "longitude": -80.6,
+        "wind_average": 2.0,
+        "wind_turbulence": 0.1
+    },
+    "flight": {
+        "heading": 90.0,
+        "inclination": 87.0,
+        "rail_length": 3.6576
+    },
+    "id": {
+        "comment": null,
+        "designer": "Brandon Schultz + Matthew Fetterman",
+        "filepath": "fivefifteen_10_23.ork",
+        "rocket_name": "Rocket"
+    },
+    "motors": {
+        "center_of_dry_mass_position": 0,
+        "coordinate_system_orientation": "nozzle_to_combustion_chamber",
+        "dry_inertia": [
+            0,
+            0,
+            0
+        ],
+        "dry_mass": 0,
+        "grain_density": 913.8351892076462,
+        "grain_initial_height": 0.681,
+        "grain_initial_inner_radius": 0.01875,
+        "grain_number": 1,
+        "grain_outer_radius": 0.0375,
+        "grain_separation": 0,
+        "grains_center_of_mass_position": 0,
+        "nozzle_position": -0.3405,
+        "nozzle_radius": 0.028124999999999997,
+        "position": 2.098495635305527,
+        "throat_radius": 0.01875,
+        "thrust_source": "fivefifteen_10_23/thrust_source.csv"
+    },
+    "nosecones": {
+        "base_radius": 0.065405,
+        "kind": "ellipsoid",
+        "length": 0.20319999999999994,
+        "name": "Nose Cone",
+        "position": 0.0
+    },
+    "parachutes": {
+        "0": {
+            "area": 3.575327972511944,
+            "cd": 1.55,
+            "cds": 5.541758357393514,
+            "deploy_altitude": 167.64000000000001,
+            "deploy_delay": 0.0,
+            "deploy_event": "altitude",
+            "name": "L3 Elliptical Parachute [Cd 1.55 (21.0 oz) 106.8 in^3]"
+        },
+        "1": {
+            "area": 0.16417322322758926,
+            "cd": 1.55,
+            "cds": 0.25446849600276333,
+            "deploy_altitude": null,
+            "deploy_delay": 0.0,
+            "deploy_event": "apogee",
+            "name": "Elliptical Parachute [Cd 1.55 (1.7 oz) 9.67 in^3]"
+        }
+    },
+    "rail_buttons": {
+        "angular_position": 0.0,
+        "distance": 1.7125949999999996,
+        "lower_position": 3.3273999999999995,
+        "name": "Rail Button",
+        "upper_position": 1.6148049999999998
+    },
+    "rocket": {
+        "center_of_mass_without_propellant": 1.296,
+        "coordinate_system_orientation": "nose_to_tail",
+        "drag_curve": "fivefifteen_10_23/drag_curve.csv",
+        "inertia": [
+            0.042,
+            0.042,
+            5.689
+        ],
+        "mass": 14.161,
+        "radius": 0.065405
+    },
+    "stored_results": {
+        "burnout_stability_margin": 4.102,
+        "flight_time": 90.715,
+        "ground_hit_velocity": 6.245,
+        "launch_rod_velocity": 20.403,
+        "max_acceleration": 65.154,
+        "max_altitude": 1606.562,
+        "max_mach": 0.541,
+        "max_stability_margin": 4.151,
+        "max_thrust": 1184.167,
+        "max_velocity": 182.876,
+        "min_stability_margin": 2.615,
+        "time_to_apogee": 18.661
+    },
+    "tails": {},
+    "trapezoidal_fins": {
+        "0": {
+            "cant_angle": 0.0,
+            "name": "Trapezoidal Fin Set",
+            "number": 4,
+            "position": 2.11455,
+            "root_chord": 0.22859999999999986,
+            "section": "square",
+            "span": 0.13081,
+            "sweep_angle": null,
+            "sweep_length": 0.1016,
+            "tip_chord": 0.1269999999999997
+        }
+    }
+}
