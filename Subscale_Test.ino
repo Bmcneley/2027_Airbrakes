@@ -22,6 +22,20 @@ constexpr int BMP_INT_PIN_OUT = 6;
 constexpr uint8_t BNO_ADDR = 0x28; // 0x28 default, 0x29 if ADR/COM3 HIGH
 constexpr uint8_t BMP_ADDR = 0x47; // 0x47 default, 0x46 if SDO tied to GND
 
+// --- State-check filtering ---
+// The flight state machine reads a filtered accel norm and relative altitude
+// instead of single raw samples. MOVING_AVERAGE needs no tuning; switch to
+// LOW_PASS once alphas have been determined.
+enum class FilterMode : uint8_t { MOVING_AVERAGE, LOW_PASS };
+constexpr FilterMode FILTER_MODE = FilterMode::MOVING_AVERAGE;
+
+constexpr size_t ACC_AVG_WINDOW = 16; // BNO055 @ 100 Hz -> ~0.075 s lag
+constexpr size_t ALT_AVG_WINDOW = 8;  // BMP581 @ 50 Hz  -> ~0.07 s lag
+
+// LOW_PASS alphas. Defaults are the moving-average equivalents, 2 / (N + 1).
+constexpr float ACC_LPF_ALPHA = 2.0f / (ACC_AVG_WINDOW + 1);
+constexpr float ALT_LPF_ALPHA = 2.0f / (ALT_AVG_WINDOW + 1);
+
 // Unit conversions
 constexpr float GRAVITY_MPS2     = 9.80665f;
 constexpr float GYRO_TO_RADIANPS = 0.0174532925f;
@@ -130,6 +144,70 @@ struct PadCalibration {
 
 static PadCalibration PAD_CAL{};
 
+// Sliding-window mean of the last N samples: fixed ring buffer + running sum (O(1), no heap)
+template <size_t N>
+class MovingAverage {
+  static_assert(N > 0, "Window must be non-empty");
+public:
+  float update(float v) {
+    if (count_ == N) {
+      sum_ -= buf_[idx_];
+    } else {
+      ++count_;
+    }
+    buf_[idx_] = v;
+    sum_ += v;
+    idx_ = (idx_ + 1) % N;
+    return value();
+  }
+  float value() const { return count_ ? static_cast<float>(sum_ / static_cast<double>(count_)) : 0.0f; }
+  bool full() const { return count_ == N; }
+
+private:
+  std::array<float, N> buf_{};
+  double sum_ = 0.0; // double so add/subtract round-off does not build up over a long flight
+  size_t idx_ = 0;
+  size_t count_ = 0;
+};
+
+// Single-pole exponential low-pass
+struct LowPass1D {
+  float alpha = 1.0f;
+  float y = 0.0f;
+  bool initialized = false;
+
+  float update(float v) {
+    if (!initialized) {
+      y = v;
+      initialized = true;
+    } else {
+      y += alpha * (v - y);
+    }
+    return y;
+  }
+  float value() const { return y; }
+};
+
+// Filter used for state checks; FILTER_MODE picks the implementation
+template <size_t N>
+class CheckFilter {
+public:
+  explicit CheckFilter(float lpf_alpha) { lpf_.alpha = lpf_alpha; }
+  float update(float v) {
+    return (FILTER_MODE == FilterMode::MOVING_AVERAGE) ? avg_.update(v) : lpf_.update(v);
+  }
+  float value() const {
+    return (FILTER_MODE == FilterMode::MOVING_AVERAGE) ? avg_.value() : lpf_.value();
+  }
+
+private:
+  MovingAverage<N> avg_{};
+  LowPass1D lpf_{};
+};
+
+static CheckFilter<ACC_AVG_WINDOW> ACC_NORM_FILTER{ACC_LPF_ALPHA};
+static CheckFilter<ALT_AVG_WINDOW> REL_ALT_FILTER{ALT_LPF_ALPHA};
+
 struct LOG_RECORD {
   uint32_t time_us = 0;
   uint8_t  state = 0;
@@ -143,6 +221,8 @@ struct LOG_RECORD {
   float    rel_alt_m = 0.0f;
   float    vx = 0.0f, vy = 0.0f, vz = 0.0f;
   uint16_t servo_us = 0;
+  float    acc_norm_filt_g = 0.0f;
+  float    rel_alt_filt_m = 0.0f;
 };
 
 template <typename T, size_t Capacity>
@@ -434,7 +514,7 @@ static void loggerTask(void* pvParameters) {
 
   logFile = LittleFS.open(path, FILE_WRITE);
   if (logFile) {
-    logFile.println("time_us,state,calib,qw,qx,qy,qz,ax_g,ay_g,az_g,acc_norm_g,gx_radps,gy_radps,gz_radps,pressure_Pa,temp_C,rel_alt_m,vx,vy,vz,servo_us");
+    logFile.println("time_us,state,calib,qw,qx,qy,qz,ax_g,ay_g,az_g,acc_norm_g,gx_radps,gy_radps,gz_radps,pressure_Pa,temp_C,rel_alt_m,vx,vy,vz,servo_us,acc_norm_filt_g,rel_alt_filt_m");
     logFile.flush();
     header_written = true;
   }
@@ -448,7 +528,7 @@ static void loggerTask(void* pvParameters) {
       if (logFile && header_written && logging_active) {
         int len = snprintf(
             line, sizeof(line),
-            "%lu,%u,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%u\n",
+            "%lu,%u,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%u,%.3f,%.2f\n",
             static_cast<unsigned long>(rec.time_us),
             static_cast<unsigned>(rec.state),
             static_cast<unsigned>(rec.calib),
@@ -457,7 +537,8 @@ static void loggerTask(void* pvParameters) {
             rec.gx_radps, rec.gy_radps, rec.gz_radps,
             rec.pressure_Pa, rec.temp_C, rec.rel_alt_m,
             rec.vx, rec.vy, rec.vz,
-            static_cast<unsigned>(rec.servo_us));
+            static_cast<unsigned>(rec.servo_us),
+            rec.acc_norm_filt_g, rec.rel_alt_filt_m);
         if (len > 0) {
           logFile.write(reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(len));
           wrote_any = true;
@@ -667,8 +748,8 @@ void loop() {
   static PROC_BMP_DATA bmp_proc{};
   static GeneralVector velocity{};
 
-  static LowPassFilter3D ACC_LPF{getAlpha(15.0f, 0.01f)};
-  static LowPassFilter3D GYRO_LPF{getAlpha(15.0f, 0.01f)};
+  static LowPassFilter3D ACC_LPF{{}, getAlpha(15.0f, 0.01f)};
+  static LowPassFilter3D GYRO_LPF{{}, getAlpha(15.0f, 0.01f)};
 
   const uint32_t now_us = micros();
 
@@ -720,6 +801,9 @@ void loop() {
     processBNO(popped_bno, bno_proc);
     ACC_LPF.update(bno_proc.ax_g, bno_proc.ay_g, bno_proc.az_g);
     GYRO_LPF.update(bno_proc.gx_radps, bno_proc.gy_radps, bno_proc.gz_radps);
+    ACC_NORM_FILTER.update(std::sqrt(bno_proc.ax_g * bno_proc.ax_g +
+                                     bno_proc.ay_g * bno_proc.ay_g +
+                                     bno_proc.az_g * bno_proc.az_g));
 
     if (last_bno_sample_us != 0) {
       const float dt_sec = static_cast<float>(popped_bno.time_micros - last_bno_sample_us) * 1e-6f;
@@ -781,6 +865,8 @@ void loop() {
         rec.vy          = velocity.y;
         rec.vz          = velocity.z;
         rec.servo_us    = current_servo_us;
+        rec.acc_norm_filt_g = ACC_NORM_FILTER.value();
+        rec.rel_alt_filt_m  = REL_ALT_FILTER.value();
         LOG_Buffer.push(rec);
         }
       }
@@ -818,6 +904,7 @@ void loop() {
       ground_altitude_m = bmp_proc.altitude_m;
       ground_alt_set = true;
     }
+    REL_ALT_FILTER.update(ground_alt_set ? (bmp_proc.altitude_m - ground_altitude_m) : 0.0f);
   }
 
   const float acc_norm_g = std::sqrt(
@@ -838,6 +925,9 @@ void loop() {
 
     last_print_ms = now_ms;
     const float rel_alt_m = ground_alt_set ? (bmp_proc.altitude_m - ground_altitude_m) : 0.0f;
+    // State checks use filtered signals (see FILTER_MODE)
+    const float check_acc_g = ACC_NORM_FILTER.value();
+    const float check_alt_m = REL_ALT_FILTER.value();
 
     Serial.print("\033[2J\033[H");
     Serial.printf("Quat w: %.4f x: %.4f y: %.4f z: %.4f | Cal: 0x%02X\n", 
@@ -848,6 +938,8 @@ void loop() {
     bno_proc.gx_radps, bno_proc.gy_radps, bno_proc.gz_radps);
     Serial.printf("BMP581 P: %.2f Pa | T: %.2f C | RelAlt: %.2f m\n",
     bmp_proc.pressure_Pa, bmp_proc.temp_C, rel_alt_m);
+    Serial.printf("Filtered (%s) AccNorm: %.3f g | RelAlt: %.2f m\n",
+    FILTER_MODE == FilterMode::MOVING_AVERAGE ? "avg" : "lpf", check_acc_g, check_alt_m);
     Serial.printf("Vel (m/s) X: %.3f Y: %.3f Z: %.3f\n", velocity.x, velocity.y, velocity.z);
     Serial.printf("Time Elapsed: %.3f \n\n", now_ms/1000.0f);
 
@@ -856,19 +948,19 @@ void loop() {
       velocity = {};
     }
 
-    if (acc_norm_g >= 5.0f && runtime_sec >= 6.0f && ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) {
+    if (check_acc_g >= 5.0f && runtime_sec >= 6.0f && ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) {
       ROCKET_STATE = FLIGHT_ENVELOPE::TAKEOFF;
       Serial.printf("| TAKEOFF DETECTED at %.3f s | STATE: %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
       static float take_off_time = millis() / 1000.0f;
-    } else if((acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::TAKEOFF && runtime_sec >= 2.0f && rel_alt_m >= 212.0f && velocity.z >= 13.7f) || take_off_time >= 1.8f) {
+    } else if((check_acc_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::TAKEOFF && runtime_sec >= 2.0f && check_alt_m >= 212.0f && velocity.z >= 13.7f) || take_off_time >= 1.8f) {
       Serial.printf("| BURNOUT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
       ROCKET_STATE = FLIGHT_ENVELOPE::BURNOUT;
       myServo.writeMicroseconds(2000);
-    } else if((acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT && runtime_sec >= 15.0f && rel_alt_m >= 545.0f && velocity.z <= 0.0f) || take_off_time >= 14.0f) {
+    } else if((check_acc_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT && runtime_sec >= 15.0f && check_alt_m >= 545.0f && velocity.z <= 0.0f) || take_off_time >= 14.0f) {
       ROCKET_STATE = FLIGHT_ENVELOPE::DESCENT;
       Serial.printf("| DESCENT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
       myServo.writeMicroseconds(500);
-    } else if(acc_norm_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::DESCENT && runtime_sec >= 80.0f && rel_alt_m <= 15.0f) {
+    } else if(check_acc_g <= 2.0f && ROCKET_STATE == FLIGHT_ENVELOPE::DESCENT && runtime_sec >= 80.0f && check_alt_m <= 15.0f) {
       Serial.printf("| DEPLOYMENT DETECTED at %.3f s | STATE %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
       ROCKET_STATE = FLIGHT_ENVELOPE::LANDED;
     }
