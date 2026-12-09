@@ -54,6 +54,10 @@ constexpr float LANDED_FAILSAFE_S  = 80.0f; // OpenRocket ground hit: 69.6 s
 constexpr size_t BARO_VEL_WINDOW      = 50;   // 1 s of BMP581 samples @ 50 Hz
 constexpr float  LANDED_MAX_SPEED_MPS = 1.0f; // |baro velocity| below this counts as landed (main: ~6.5 m/s)
 
+// Takeoff fallback when the BNO055 is missing (BMP581 only)
+constexpr float BARO_TAKEOFF_ALT_M   = 20.0f; // Filtered altitude that counts as takeoff
+constexpr float BARO_TAKEOFF_DELAY_S = 0.72f; // OpenRocket: time to climb 20 m; take_off_time is back-dated by this
+
 // ============================================================================
 // Simulation config (set from the command line)
 // ============================================================================
@@ -70,6 +74,8 @@ struct SimConfig {
   float acc_noise_mps2     = 0.0f;    // Uniform +/- noise on accel
   float alt_noise_m        = 0.0f;    // Uniform +/- noise on baro altitude
   uint32_t seed            = 12345;
+  bool no_bno              = false;   // Simulate BNO055 missing on I2C
+  bool no_bmp              = false;   // Simulate BMP581 missing on I2C
   bool baro_stuck          = false;   // Baro reports ground level all flight (tests failsafes)
   bool verbose             = false;   // Print the 5 Hz status dump like the sketch does
 };
@@ -468,6 +474,16 @@ static FLIGHT_ENVELOPE ROCKET_STATE = FLIGHT_ENVELOPE::IDLE;
 static float ground_altitude_m = 0.0f;
 static bool ground_alt_set = false;
 
+// Sensor presence, set in setup(). With one sensor missing, flight continues:
+// sensor checks that need it are disabled and the failsafe timers take over.
+static bool bno_ok = false;
+static bool bmp_ok = false;
+
+void printSensorStatus() {
+  Serial.printf("Sensors: BNO055 %s | BMP581 %s%s\n", bno_ok ? "OK" : "MISSING", bmp_ok ? "OK" : "MISSING",
+                (bno_ok && bmp_ok) ? "" : " -> sensor checks disabled, using failsafe timers");
+}
+
 // --- Simulated sensors (replace the I2C reads) ---
 
 static uint32_t sim_launch_us = 0;
@@ -633,7 +649,18 @@ void setup() {
   randomSeed(CFG.seed);
   myServo.attach(servoPin, 500, 2500);
 
-  if (runPadCalibration(PAD_CAL, 150, 10)) {
+  // Simulated sensor presence (flight sketch: detected on I2C)
+  bno_ok = !CFG.no_bno;
+  bmp_ok = !CFG.no_bmp;
+  if (!bno_ok && !bmp_ok) {
+    Serial.println("FAULT: neither BNO055 nor BMP581 available; cannot detect flight");
+    std::exit(1);
+  }
+  printSensorStatus();
+
+  if (!bno_ok) {
+    Serial.println("Skipping pad calibration: no BNO055");
+  } else if (runPadCalibration(PAD_CAL, 150, 10)) {
     Serial.printf("Pad cal complete | AccBias (m/s^2): [%.4f, %.4f, %.4f] | GyroBias (rad/s): [%.5f, %.5f, %.5f]\n",
     PAD_CAL.lin_acc_bias_mps2.x,
     PAD_CAL.lin_acc_bias_mps2.y,
@@ -665,10 +692,50 @@ void loop() {
   static LowPassFilter3D ACC_LPF{{}, getAlpha(15.0f, 0.01f)};
   static LowPassFilter3D GYRO_LPF{{}, getAlpha(15.0f, 0.01f)};
 
+  // Builds a log row from the latest processed data. Called per BNO055 sample,
+  // or per BMP581 sample when there is no BNO055.
+  auto pushLogRecord = [&](uint32_t time_us) {
+    if (ROCKET_STATE != FLIGHT_ENVELOPE::IDLE && ROCKET_STATE != FLIGHT_ENVELOPE::LANDED) {
+      const float current_rel_alt_m = ground_alt_set ? (bmp_proc.altitude_m - ground_altitude_m) : 0.0f;
+      const float current_acc_norm_g = std::sqrt(
+      bno_proc.ax_g * bno_proc.ax_g +
+      bno_proc.ay_g * bno_proc.ay_g +
+      bno_proc.az_g * bno_proc.az_g);
+      const uint16_t current_servo_us = (ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT) ? 2000U : 500U;
+
+      LOG_RECORD rec{};
+      rec.time_us     = time_us;
+      rec.state       = static_cast<uint8_t>(ROCKET_STATE);
+      rec.calib       = bno_proc.calib_stat;
+      rec.qw          = bno_proc.quat.w;
+      rec.qx          = bno_proc.quat.x;
+      rec.qy          = bno_proc.quat.y;
+      rec.qz          = bno_proc.quat.z;
+      rec.ax_g        = bno_proc.ax_g;
+      rec.ay_g        = bno_proc.ay_g;
+      rec.az_g        = bno_proc.az_g;
+      rec.acc_norm_g  = current_acc_norm_g;
+      rec.gx_radps    = bno_proc.gx_radps;
+      rec.gy_radps    = bno_proc.gy_radps;
+      rec.gz_radps    = bno_proc.gz_radps;
+      rec.pressure_Pa = bmp_proc.pressure_Pa;
+      rec.temp_C      = bmp_proc.temp_C;
+      rec.rel_alt_m   = current_rel_alt_m;
+      rec.vx          = velocity.x;
+      rec.vy          = velocity.y;
+      rec.vz          = velocity.z;
+      rec.servo_us    = current_servo_us;
+      rec.acc_norm_filt_g = ACC_FILTER.norm();
+      rec.rel_alt_filt_m  = REL_ALT_FILTER.value();
+      rec.baro_vz_mps     = BARO_VEL.value();
+      LOG_Buffer.push(rec);
+    }
+  };
+
   const uint32_t now_us = micros();
 
   // Simulated BNO055 sample (replaces the I2C burst reads)
-  if ((now_us - last_bno_poll_us) >= BNO_POLL_US) {
+  if (bno_ok && (now_us - last_bno_poll_us) >= BNO_POLL_US) {
     last_bno_poll_us = now_us;
     RAW_BNO_DATA raw{};
     simReadBNO(raw, now_us);
@@ -715,48 +782,14 @@ void loop() {
           velocity = {};
         }
 
-        if(ROCKET_STATE != FLIGHT_ENVELOPE::IDLE && ROCKET_STATE != FLIGHT_ENVELOPE::LANDED){
-        const float current_rel_alt_m = ground_alt_set ? (bmp_proc.altitude_m - ground_altitude_m) : 0.0f;
-        const float current_acc_norm_g = std::sqrt(
-        bno_proc.ax_g * bno_proc.ax_g +
-        bno_proc.ay_g * bno_proc.ay_g +
-        bno_proc.az_g * bno_proc.az_g);
-        const uint16_t current_servo_us = (ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT) ? 2000U : 500U;
-
-        LOG_RECORD rec{};
-        rec.time_us     = popped_bno.time_micros;
-        rec.state       = static_cast<uint8_t>(ROCKET_STATE);
-        rec.calib       = bno_proc.calib_stat;
-        rec.qw          = bno_proc.quat.w;
-        rec.qx          = bno_proc.quat.x;
-        rec.qy          = bno_proc.quat.y;
-        rec.qz          = bno_proc.quat.z;
-        rec.ax_g        = bno_proc.ax_g;
-        rec.ay_g        = bno_proc.ay_g;
-        rec.az_g        = bno_proc.az_g;
-        rec.acc_norm_g  = current_acc_norm_g;
-        rec.gx_radps    = bno_proc.gx_radps;
-        rec.gy_radps    = bno_proc.gy_radps;
-        rec.gz_radps    = bno_proc.gz_radps;
-        rec.pressure_Pa = bmp_proc.pressure_Pa;
-        rec.temp_C      = bmp_proc.temp_C;
-        rec.rel_alt_m   = current_rel_alt_m;
-        rec.vx          = velocity.x;
-        rec.vy          = velocity.y;
-        rec.vz          = velocity.z;
-        rec.servo_us    = current_servo_us;
-        rec.acc_norm_filt_g = ACC_FILTER.norm();
-        rec.rel_alt_filt_m  = REL_ALT_FILTER.value();
-        rec.baro_vz_mps     = BARO_VEL.value();
-        LOG_Buffer.push(rec);
-        }
+        pushLogRecord(popped_bno.time_micros);
       }
     }
     last_bno_sample_us = popped_bno.time_micros;
   }
 
   // Simulated BMP581 sample (replaces the I2C burst read)
-  if ((now_us - last_bmp_poll_us) >= BMP_POLL_US) {
+  if (bmp_ok && (now_us - last_bmp_poll_us) >= BMP_POLL_US) {
     last_bmp_poll_us = now_us;
     RAW_BMP_DATA raw{};
     simReadBMP(raw, now_us);
@@ -764,6 +797,7 @@ void loop() {
   }
 
   RAW_BMP_DATA popped_bmp{};
+  bool new_bmp_sample = false;
 
   while (BMP_Buffer.pop(popped_bmp)) {
     processBMP(popped_bmp, bmp_proc);
@@ -773,6 +807,8 @@ void loop() {
     }
     REL_ALT_FILTER.update(ground_alt_set ? (bmp_proc.altitude_m - ground_altitude_m) : 0.0f);
     BARO_VEL.update(REL_ALT_FILTER.value(), popped_bmp.time_micros);
+    new_bmp_sample = true;
+    if (!bno_ok) pushLogRecord(popped_bmp.time_micros);
   }
 
   const float acc_norm_g = std::sqrt(
@@ -823,18 +859,24 @@ void loop() {
 
   // State checks run on every new BNO sample (100 Hz), not at the 5 Hz print rate,
   // so a transition is acted on within ~10 ms of the filtered signal crossing a threshold.
-  if (new_bno_sample) {
+  if (new_bno_sample || new_bmp_sample) {
     // Seconds since TAKEOFF was detected (take_off_time is set at that moment)
     const float flight_sec = (ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) ? 0.0f : (runtime_sec - take_off_time);
+    // Sensor checks need both accel and altitude; with either sensor missing, only the failsafe timers act
+    const bool have_both = bno_ok && bmp_ok;
 
     if (ROCKET_STATE == FLIGHT_ENVELOPE::IDLE) {
-      if (check_acc_g >= 5.0f && runtime_sec >= ARM_LOCKOUT_S) {
+      // Accel detects takeoff; without a BNO055 fall back to the baro, back-dated by its climb time
+      const bool accel_takeoff = bno_ok && check_acc_g >= 5.0f;
+      const bool baro_takeoff  = !bno_ok && bmp_ok && check_alt_m >= BARO_TAKEOFF_ALT_M;
+      if ((accel_takeoff || baro_takeoff) && runtime_sec >= ARM_LOCKOUT_S) {
         ROCKET_STATE = FLIGHT_ENVELOPE::TAKEOFF;
-        take_off_time = runtime_sec;
-        Serial.printf("| TAKEOFF DETECTED at %.3f s | STATE: %d |\n", runtime_sec, static_cast<int>(ROCKET_STATE));
+        take_off_time = runtime_sec - (baro_takeoff ? BARO_TAKEOFF_DELAY_S : 0.0f);
+        Serial.printf("| TAKEOFF DETECTED at %.3f s (%s) | STATE: %d |\n", runtime_sec,
+                      accel_takeoff ? "accel" : "baro", static_cast<int>(ROCKET_STATE));
       }
     } else if (ROCKET_STATE == FLIGHT_ENVELOPE::TAKEOFF) {
-      const bool sensor_burnout = check_acc_g <= 2.0f && check_alt_m >= 212.0f && velocity.z >= 13.7f;
+      const bool sensor_burnout = have_both && check_acc_g <= 2.0f && check_alt_m >= 212.0f && velocity.z >= 13.7f;
       if (sensor_burnout || flight_sec >= BURNOUT_FAILSAFE_S) {
         ROCKET_STATE = FLIGHT_ENVELOPE::BURNOUT;
         Serial.printf("| BURNOUT DETECTED at %.3f s (flight %.3f s, %s) | STATE %d |\n", runtime_sec, flight_sec,
@@ -842,7 +884,7 @@ void loop() {
         myServo.writeMicroseconds(2000);
       }
     } else if (ROCKET_STATE == FLIGHT_ENVELOPE::BURNOUT) {
-      const bool sensor_apogee = check_acc_g <= 2.0f && check_alt_m >= 545.0f && velocity.z <= 0.0f;
+      const bool sensor_apogee = have_both && check_acc_g <= 2.0f && check_alt_m >= 545.0f && velocity.z <= 0.0f;
       if (sensor_apogee || flight_sec >= DESCENT_FAILSAFE_S) {
         ROCKET_STATE = FLIGHT_ENVELOPE::DESCENT;
         Serial.printf("| DESCENT DETECTED at %.3f s (flight %.3f s, %s) | STATE %d |\n", runtime_sec, flight_sec,
@@ -850,8 +892,8 @@ void loop() {
         myServo.writeMicroseconds(500);
       }
     } else if (ROCKET_STATE == FLIGHT_ENVELOPE::DESCENT) {
-      const bool sensor_landed = check_acc_g <= 2.0f && check_alt_m <= 15.0f &&
-                                 BARO_VEL.valid() && std::fabs(BARO_VEL.value()) < LANDED_MAX_SPEED_MPS;
+      const bool sensor_landed = have_both && check_acc_g <= 2.0f && check_alt_m <= 15.0f &&
+                                              BARO_VEL.valid() && std::fabs(BARO_VEL.value()) < LANDED_MAX_SPEED_MPS;
       if (sensor_landed || flight_sec >= LANDED_FAILSAFE_S) {
         ROCKET_STATE = FLIGHT_ENVELOPE::LANDED;
         Serial.printf("| LANDED DETECTED at %.3f s (flight %.3f s, %s) | STATE %d |\n", runtime_sec, flight_sec,
@@ -912,6 +954,8 @@ static void usage(const char* argv0) {
       "  --alt-noise A       uniform +/- baro altitude noise in m (default 0)\n"
       "  --seed N            RNG seed for noise (default 12345)\n"
       "  --baro-stuck        barometer reads ground level all flight (exercises failsafes)\n"
+      "  --no-bno            simulate the BNO055 missing on I2C\n"
+      "  --no-bmp            simulate the BMP581 missing on I2C\n"
       "  -v, --verbose       print the 5 Hz status dump\n"
       "Exit code: 0 if the state machine reached LANDED, 1 otherwise, 2 on bad input.\n",
       argv0);
@@ -934,6 +978,8 @@ int main(int argc, char** argv) {
     else if (a == "--alt-noise") CFG.alt_noise_m = std::stof(next("--alt-noise"));
     else if (a == "--seed") CFG.seed = static_cast<uint32_t>(std::stoul(next("--seed")));
     else if (a == "--baro-stuck") CFG.baro_stuck = true;
+    else if (a == "--no-bno") CFG.no_bno = true;
+    else if (a == "--no-bmp") CFG.no_bmp = true;
     else if (a == "-v" || a == "--verbose") CFG.verbose = true;
     else if (!a.empty() && a[0] == '-') { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     else CFG.csv_path = a;
